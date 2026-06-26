@@ -1,5 +1,5 @@
 [project]
-name = "camera-drift"
+name = "AugmentedReality"
 version = "0.1.0"
 description = "摄像头偏移检测与关键区域自适应（基于单应估计）"
 requires-python = ">=3.11"

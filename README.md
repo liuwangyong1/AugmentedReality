@@ -1,4 +1,4 @@
-# 摄像头偏移检测与关键区域自适应
+# AugmentedReality — 摄像头偏移检测与关键区域自适应
 
 固定安防摄像头一旦被风吹、震动、碰撞而发生**三轴旋转**（pan/tilt/roll），人工画在画面上的「关键区域」多边形就会漂到错误的真实位置，导致 YOLO 误报。
 
@@ -18,14 +18,15 @@
 - [核心概念](#核心概念)
 - [快速开始（端到端 3 步）](#快速开始端到端-3-步)
 - [第一步：标定（导入标准位图 + 多边形）](#第一步标定导入标准位图--多边形)
-- [第二步：查看校准结果（单帧命令行）](#第二步查看校准结果单帧命令行)
+- [单张图片：会话式跟踪](#单张图片会话式跟踪)
+- [批量图片：会话式跨帧跟踪](#批量图片会话式跨帧跟踪)
 - [视频流：直接标定 + 整段输出](#视频流直接标定--整段输出)
 - [第三步：接入运行时（Python API）](#第三步接入运行时python-api)
 - [昼夜多参考帧](#昼夜多参考帧)
 - [低纹理 / 强光照降级（ECC）](#低纹理--强光照降级ecc)
 - [配置参数速查](#配置参数速查)
 - [输出与告警解读](#输出与告警解读)
-- [缓存文件格式](#缓存文件格式)
+- [缓存与会话文件格式](#缓存与会话文件格式)
 - [模块结构](#模块结构)
 - [已知约束与注意事项](#已知约束与注意事项)
 
@@ -83,21 +84,29 @@ YOLO 照常每帧跑；偏移检测低频跑，互不影响。
 
 ## 快速开始（端到端 3 步）
 
-下面用一张你自己的标准位图 `ref.jpg` 演示。假设关键区域是一个矩形。
+下面用一组按时间顺序拍的标准位图片 `imgs/000.jpg..003.jpg` 演示（首帧即标准位）。假设关键区域是一个矩形。
 
 ```bash
-# 1) 标定：把标准位图 + 多边形 存成缓存
-uv run python calibrate.py ref.jpg \
-    --polygon "100,100 540,100 540,380 100,380" \
-    -o cache/cam01.npz
+# 1) 把这一组图片丢给会话式跟踪：首帧自动标定，后续帧链式匹配估 H
+uv run python track_pics.py imgs/ -o out/ \
+    --polygon "100,100 540,100 540,380 100,380"
 
-# 2) 相机转动后，拿一张当前帧 current.jpg，看多边形是否跟住 + 报偏移/角度
-uv run python track.py cache/cam01.npz current.jpg -o result.png
+# 2) 看输出：out/frame_0000.jpg..frame_0003.jpg 每帧画好绿色多边形 + 灰色原位 + 匹配特征点
+#    out/session.json 记录每帧的 H / 特征数 / 匹配数 / 重叠率 / 偏移 / 角度
 
-# 3) 打开 result.png：绿色多边形=校正后跟随的区域，灰色细线=原始参考位置
+# 3) 接续处理新来的图片（不必重跑首帧）
+uv run python track_pics.py imgs/new/ --session out/session.json -o out/
 ```
 
-> 手上是**视频**？可以全程命令行：`calibrate.py input.mp4 ...`（自动取首帧标定）+ `track_video.py ... input.mp4 -o output.mp4`（逐帧画框输出整段视频）。详见[视频流：直接标定 + 整段输出](#视频流直接标定--整段输出)。
+`frame_XXXX.jpg` 里：
+- **绿色实线**：校正后跟随真实区域的多边形；
+- **灰色细线**：原始参考位置（首帧标注的位置，对比用）；
+- **绿色小点**：本帧匹配成功的 ORB 特征点；
+- 画幅之外的历史内容会**递归拼接**过来，能直观看到相机相对首帧转了多少。
+
+> 只有一张当前帧想看结果？用 `track.py`（单图会话入口，详见[单张图片：会话式跟踪](#单张图片会话式跟踪)）。
+>
+> 手上是**视频**？可以全程命令行：`calibrate.py input.mp4 ...`（自动取首帧标定成缓存）+ `track_video.py ... input.mp4 -o output.mp4`（逐帧画框输出整段视频）。详见[视频流：直接标定 + 整段输出](#视频流直接标定--整段输出)。
 
 ---
 
@@ -167,43 +176,98 @@ uv run python calibrate.py input.mp4 --draw -o cache/cam01.npz
 
 ---
 
-## 第二步：查看校准结果（单帧命令行）
+## 单张图片：会话式跟踪
 
-`track.py` 载入缓存 + 一张当前帧，**估 H → 报偏移 → 报角度 → 投影多边形**，并可把结果画到图上。
+`track.py` 是**单图会话入口**：第一张图自动进入标定（需提供多边形），后续图接续 session 链式匹配估 H，并报偏移/角度/投影多边形。
 
 ```bash
-uv run python track.py cache/cam01.npz current.jpg -o result.png
+# 首帧（自动标定，多边形三选一，与 calibrate.py 一致）
+uv run python track.py imgs/000.jpg -o out/ --polygon "100,100 540,100 540,380 100,380"
+
+# 后续帧（接续已有 session.json）
+uv run python track.py imgs/003.jpg -o out/ --session out/session.json
 ```
 
-典型输出：
+每帧输出 `out/frame_XXXX.{npz,jpg}`，并在 `out/session.json` 追加一条记录。终端打印：
 
 ```
-good=555 inliers=524 ratio=0.94 ok=True
-[偏移] [告警]: 偏离标准位：最大角位移 82.9px > 15.0px
-       最大角位移=82.9px 平均=61.2px
-[角度] pan=+0.12° tilt=-0.30° roll=-9.98° (f≈610px)
-投影后多边形: [[99.4, 139.9], [320.4, 95.4], ...]
-已保存标注图: result.png
+[帧 1] OK: method=orb ref=0
+  图片: imgs/001.jpg
+  特征=1842 匹配=156 内点=132 重叠率=0.78
+  [偏移] [告警]: 偏离标准位：最大角位移 82.9px > 15.0px
+         最大角位移=82.9px 平均=61.2px
+  [角度] pan=+0.12° tilt=-0.30° roll=-9.98° (f≈610px)
+  输出图: out/frame_0001.jpg
+  清单: out/session.json
 ```
 
-`result.png` 里：
-- **绿色实线**：校正后跟随真实区域的多边形；
-- **灰色细线**：原始参考位置（对比用，能直观看到相机转了多少）。
+`frame_XXXX.jpg` 里：
+- **绿色实线**：校正后跟随真实区域的多边形（相对首帧坐标系，由累积 H `H_0→cur` 投影）；
+- **灰色细线**：原始参考位置；
+- **绿色小点**：本帧匹配成功的 ORB 特征点；
+- 画幅之外的历史内容会**递归拼接**（warp 上一帧输出图），能直观看到相机相对首帧的累积转动。
 
 ### 参数说明
 
-| 参数 | 默认 | 说明 |
-|------|------|------|
-| `cache` | — | 标定缓存 `.npz` |
-| `current` | — | 当前帧图片 |
-| `-o, --out` | 无 | 标注输出图路径（不给则只打印不画图） |
-| `--ratio` | `0.75` | 比率测试阈值（越小匹配越严格） |
-| `--ransac` | `3.0` | RANSAC 重投影阈值(px) |
-| `--drift-thresh` | `15.0` | 偏移告警阈值(px) |
+| 参数 | 必填 | 默认 | 说明 |
+|------|------|------|------|
+| `current` | 是 | — | 当前帧图片 |
+| `-o, --out` | 否 | `out` | 输出目录（存 frame_XXXX.npz/.jpg + session.json） |
+| `--session` | 否 | 无 | 已有 `session.json` 路径（后续帧接续；不给则视为首帧标定） |
+| `--polygon-file` | 首帧三选一 | — | 多边形 JSON 文件 `[[x,y],...]` |
+| `--polygon` | 首帧三选一 | — | 内联多边形 `"x,y x,y ..."` |
+| `--draw` | 首帧三选一 | — | 交互画多边形 |
+| `--max-display` | 否 | `1280` | 交互画窗口最长边像素上限 |
+| `--drift-thresh` | 否 | `15.0` | 偏移告警阈值(px) |
 
-退出码：`0`=正常，`1`=读不到图，`2`=H 估计失败（画面变化过大/纹理不足，应人工介入）。
+> 💡 首帧标定与 `calibrate.py` 完全一致（同一套多边形导入 + ORB 检测），只是标定结果存成会话里的 `frame_0000.npz` 而非独立 `cache/*.npz`。视频流/多参考帧仍建议用 `calibrate.py` 生成独立缓存。
 
-> 💡 **如何制造一张「旋转后」的测试帧**：把相机手动转一个小角度再截一帧；或对参考帧做一次已知单应变换（详见 [`CLAUDE.md`](CLAUDE.md) 验证标准）。绿色多边形稳稳贴住真实区域、角度合理，即说明工作正常。
+---
+
+## 批量图片：会话式跨帧跟踪
+
+`track_pics.py` 是**批量入口**：按文件名顺序逐帧调会话跟踪，首帧标定，后续帧链式匹配，全程打印日志。
+
+```bash
+# 目录输入（按名排序）；无多边形参数时首帧自动进入交互画标注
+uv run python track_pics.py imgs/ -o out/
+
+# 已有多边形坐标时直接用（跳过交互画）
+uv run python track_pics.py imgs/ -o out/ --polygon "100,100 540,100 540,380 100,380"
+
+# 多个文件 / 混合目录
+uv run python track_pics.py imgs/000.jpg imgs/001.jpg imgs/002.jpg -o out/
+
+# 接续已有会话（处理新一批图片）
+uv run python track_pics.py imgs/new/ --session out/session.json -o out/
+```
+
+每帧打印：帧号、方法（orb/ecc/failed）、匹配的参考帧索引、特征/匹配/内点数、重叠率、偏移告警、角度。结束打印汇总（总帧数、失败数、告警帧数）。
+
+> **黑边裁剪**：源图（如视频截图带 letterbox 黑边）在读取时自动裁掉四周黑色区域，确保输出拼接图无黑边污染。由 `crop_black_borders()` 统一处理，`track_pics.py` 和 `track.py` 均生效。
+
+### 链式匹配与特征累积（核心机制）
+
+- **链式匹配**：后续帧 N 在最近 **20 帧**（`SessionConfig.match_window`）中全部尝试匹配，取**内点最多**且通过门控者。全失败则 ECC 降级（参考帧=上一帧原图，init_H 取最后一次 ORB 粗解）。
+- **H 累积链**：`H_0→cur = H_ref→cur @ H_0→ref`（首帧 `H_0→0 = I`）。多边形投影始终用 `H_0→cur`，保证相对首次标注坐标系一致。
+- **特征累积**（不设上限，存入每帧 `frame_XXXX.npz` 的 `accum_kp/accum_des`）：
+  - ORB 成功：本帧特征 + 上一帧累积中**不可见**（落在画幅外）的部分（经 `H_prev→cur` 变换坐标，允许负值）；
+  - ECC 成功：本帧特征 + 上一帧累积**全部**（变换后，因 ECC 无法判定覆盖）。
+  - 累积集让后续帧即使与首帧无直接重叠，也能通过中间帧的特征"接力"匹配。
+- **递归拼接输出图**：warp 上一帧输出图（已含更早历史）到本帧坐标系，画布为并集 bbox（上限为本帧 2 倍，防止病态 H 爆内存）；用 mask 合成避免黑边，本帧图像覆盖重叠区，使历史内容仅在本帧画幅外可见。
+
+> ⚠️ 链式匹配会**累积误差**（每级匹配误差相乘）。相机小幅云台偏转时其实"始终对首帧匹配"更稳；链式匹配的价值在于"相机会大幅移动、与首帧重叠逐渐消失"的轨迹场景。门控阈值沿用 `tracker.py`（内点≥40 / 比率≥0.5 / 误差≤3px，ECC `cc≥0.6`）。
+
+### 参数说明
+
+| 参数 | 必填 | 默认 | 说明 |
+|------|------|------|------|
+| `inputs` | 是 | — | 图片文件或目录（目录按名排序），可多个 |
+| `-o, --out` | 否 | `out` | 输出目录 |
+| `--session` | 否 | 无 | 已有 `session.json`（接续；不给则首帧标定） |
+| `--polygon-file` / `--polygon` / `--draw` | 否 | 交互画 | 多边形来源；不给则首帧自动进入交互画标注 |
+| `--max-display` | 否 | `1280` | 交互画窗口最长边像素上限 |
+| `--drift-thresh` | 否 | `15.0` | 偏移告警阈值(px) |
 
 ---
 
@@ -252,8 +316,8 @@ uv run python track_video.py cache/cam01.npz input.mp4 -o output.mp4
 
 ```python
 import cv2
-from camera_drift.calibration import load_calibration
-from camera_drift.tracker import PolygonTracker, TrackerConfig
+from augmented_reality.calibration import load_calibration
+from augmented_reality.tracker import PolygonTracker, TrackerConfig
 
 calib = load_calibration("cache/cam01.npz")
 tracker = PolygonTracker(calib, TrackerConfig(drift_thresh_px=15.0))
@@ -302,8 +366,8 @@ uv run python calibrate.py ref_night.jpg --polygon-file poly.json -o cache/cam01
 ```
 
 ```python
-from camera_drift.multiref import CalibrationBank
-from camera_drift.tracker import PolygonTracker
+from augmented_reality.multiref import CalibrationBank
+from augmented_reality.tracker import PolygonTracker
 
 bank = CalibrationBank.load([
     "cache/cam01_day.npz",
@@ -335,7 +399,7 @@ ECC 是默认开启的，无需额外配置；可用 `TrackerConfig(use_ecc=Fals
 
 ## 配置参数速查
 
-`TrackerConfig`（`camera_drift/tracker.py`）——这些阈值应按现场相机分辨率/抖动情况调，默认值是合理起点：
+`TrackerConfig`（`augmented_reality/tracker.py`）——这些阈值应按现场相机分辨率/抖动情况调，默认值是合理起点：
 
 | 参数 | 默认 | 说明 |
 |------|------|------|
@@ -364,9 +428,11 @@ ECC 是默认开启的，无需额外配置；可用 `TrackerConfig(use_ecc=Fals
 
 ---
 
-## 缓存文件格式
+## 缓存与会话文件格式
 
-`.npz`（`np.savez_compressed`，**不使用 pickle**，`allow_pickle=False` 安全加载），字段：
+### 标定缓存 `.npz`（`calibrate.py` / `Calibration`）
+
+`np.savez_compressed`，**不使用 pickle**，`allow_pickle=False` 安全加载，字段：
 
 | 键 | 说明 |
 |----|------|
@@ -376,26 +442,40 @@ ECC 是默认开启的，无需额外配置；可用 `TrackerConfig(use_ecc=Fals
 | `polygon` | 多边形 `K×2` float32（参考帧坐标系） |
 | `nfeatures` | 标定时的 ORB 特征数 |
 
-用 `camera_drift.calibration.load_calibration(path)` 读取，得到 `Calibration` 对象。
+用 `augmented_reality.calibration.load_calibration(path)` 读取，得到 `Calibration` 对象。
+
+### 会话文件（`track.py` / `track_pics.py`）
+
+会话输出目录下：
+
+| 文件 | 说明 |
+|------|------|
+| `frame_XXXX.npz` | 每帧的状态包：`ref_frame`(本帧原图) / `own_kp,own_des`(本帧 ORB 特征) / `accum_kp,accum_des`(累积特征集，坐标系为本帧) / `H0_to_cur`(首帧→本帧 3×3) / `polygon_cur`(投影后多边形) |
+| `frame_XXXX.jpg` | 每帧的标注输出图（多边形 + 原位 + 匹配特征点 + 递归拼接的历史画幅外内容） |
+| `session.json` | 清单：`polygon` + `config` + `frames[]`，每条含 `index/image_path/method/matched_ref_idx/num_features/num_matched/num_inliers/overlap_ratio/H_ref_to_cur/H_0_to_cur/polygon_cur/feature_cache/out_image` |
+
+用 `augmented_reality.session.TrackSession.from_manifest(path)` 可恢复会话继续处理后续帧。
 
 ---
 
 ## 模块结构
 
 ```
-camera_drift/
+augmented_reality/
 ├─ features.py      ORB 检测器 + 关键点序列化（单点定义，标定/估H 共用同参数）
 ├─ calibration.py   标定数据生成 / 保存 / 读取（低纹理容错）
-├─ homography.py    估 H 主链路 + 多边形投影 + 内点重投影误差
+├─ homography.py    估 H 主链路 + 多边形投影 + 内点重投影误差（match_features 供链式匹配复用）
 ├─ angles.py        自标定焦距 + 旋转分解 pan/tilt/roll
 ├─ drift.py         偏移量检测与告警
 ├─ multiref.py      多参考帧库 + 择优（应对昼夜）
 ├─ ecc.py           金字塔 ECC 降级（低纹理/强光照）
-└─ tracker.py       全自动校正 + 估计降级 + 四道保护（总集成）
+├─ tracker.py       全自动校正 + 估计降级 + 四道保护（视频流总集成）
+└─ session.py       图片序列会话跟踪：链式匹配 + 特征累积 + H 累积链 + 递归拼接输出
 
 calibrate.py        命令行：标定（导入参考帧/视频首帧 + 多边形 → 缓存）
-track.py            命令行：单帧演示（估 H → 报偏移/角度 → 画多边形）
-track_video.py      命令行：整段视频逐帧校正 → 输出标注视频
+track.py            命令行：单图会话入口（首帧标定 / 后续帧接续 session）
+track_pics.py       命令行：批量图片会话跟踪（按序逐帧，打印日志）
+track_video.py      命令行：整段视频逐帧校正 → 输出标注视频（用 PolygonTracker）
 main.py             环境冒烟检查
 ```
 

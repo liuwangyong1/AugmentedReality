@@ -21,7 +21,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from camera_drift import calibration
+from augmented_reality import calibration
 
 
 VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".m4v", ".wmv", ".flv"}

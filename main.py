@@ -9,7 +9,7 @@ ORB + BFMatcher + findHomography(RANSAC) 把变换估回来，
 import cv2
 import numpy as np
 
-from camera_drift import __version__
+from augmented_reality import __version__
 
 
 def _make_textured_image(size: int = 480) -> np.ndarray:

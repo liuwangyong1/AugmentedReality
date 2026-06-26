@@ -1,77 +1,103 @@
-"""估 H 主链路演示：载入标定缓存 + 当前帧 -> 估 H -> 投影多边形。
+"""单张图片 track：首帧自动标定，后续帧链式匹配估 H 并投影多边形。
 
 用法：
-  uv run python track.py cache/cam01.npz current.jpg -o out.png
+  # 首帧（自动标定，需提供多边形）
+  uv run python track.py imgs/000.jpg -o out/ --polygon "100,100 380,100 380,380 100,380"
 
-输出当前帧上投影后的多边形（绿色）与原参考多边形位置（灰色虚线对比），
-并打印好匹配数 / 内点数。多边形稳稳跟住真实区域 => 第三步成立。
+  # 后续帧（接续已有 session）
+  uv run python track.py imgs/003.jpg -o out/ --session out/session.json
+
+输出：out/frame_XXXX.{npz,jpg} + out/session.json（每帧记录路径/H/特征数/匹配数等）。
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 import cv2
 import numpy as np
 
-from camera_drift import angles, drift, homography
-from camera_drift.calibration import load_calibration
+from calibrate import _draw_polygon, _load_polygon_file, _parse_inline
+from augmented_reality import angles, drift
+from augmented_reality.session import FrameRecord, TrackSession, crop_black_borders
 
 
-def draw_polygon(image: np.ndarray, polygon: np.ndarray, color, thickness=2) -> np.ndarray:
-    pts = polygon.reshape(-1, 1, 2).astype(np.int32)
-    cv2.polylines(image, [pts], isClosed=True, color=color, thickness=thickness)
-    return image
+def _get_polygon(args, frame: np.ndarray) -> np.ndarray:
+    if args.polygon_file:
+        return _load_polygon_file(args.polygon_file)
+    if args.polygon:
+        return _parse_inline(args.polygon)
+    if args.draw:
+        return _draw_polygon(frame, max_display=args.max_display)
+    print("需提供 --polygon-file / --polygon / --draw 之一（首帧标定）", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def _print_log(rec: FrameRecord) -> None:
+    tag = "失败" if rec.method == "failed" else ("告警" if False else "OK")
+    print(f"[帧 {rec.index}] {tag}: method={rec.method} ref={rec.matched_ref_idx}")
+    print(f"  图片: {rec.image_path}")
+    if rec.method != "failed":
+        print(f"  特征={rec.num_features} 匹配={rec.num_matched} 内点={rec.num_inliers} "
+              f"重叠率={rec.overlap_ratio:.2f}")
+        print(f"  输出图: {rec.out_image}")
+    else:
+        print(f"  特征={rec.num_features}（匹配失败，仅记录路径）")
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="估 H 并投影多边形")
-    ap.add_argument("cache", help="标定缓存 .npz")
+    ap = argparse.ArgumentParser(description="单张图片 track（首帧标定 / 后续帧接续会话）")
     ap.add_argument("current", help="当前帧图片")
-    ap.add_argument("-o", "--out", default=None, help="标注输出图路径")
-    ap.add_argument("--ratio", type=float, default=0.75)
-    ap.add_argument("--ransac", type=float, default=3.0)
+    ap.add_argument("-o", "--out", default="out", help="输出目录（默认 out/）")
+    ap.add_argument("--session", default=None, help="已有 session.json 路径（后续帧接续）")
+    ap.add_argument("--polygon-file", help="多边形 JSON 文件 [[x,y],...]")
+    ap.add_argument("--polygon", help='内联多边形 "x,y x,y ..."')
+    ap.add_argument("--draw", action="store_true", help="交互画多边形")
+    ap.add_argument("--max-display", type=int, default=1280, help="交互画窗口最长边像素上限")
     ap.add_argument("--drift-thresh", type=float, default=15.0, help="角位移告警阈值(px)")
     args = ap.parse_args(argv)
 
-    calib = load_calibration(args.cache)
     frame = cv2.imread(args.current, cv2.IMREAD_COLOR)
     if frame is None:
         print(f"读不到当前帧: {args.current}", file=sys.stderr)
         return 1
+    frame = crop_black_borders(frame)
 
-    res = homography.estimate_homography(calib, frame, ratio=args.ratio, ransac_thresh=args.ransac)
-    print(f"good={res.num_good} inliers={res.num_inliers} ratio={res.inlier_ratio:.2f} ok={res.ok}")
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 需求1：偏移检测与告警（含 H 失败兜底）
-    report = drift.evaluate(res, frame.shape, drift_thresh_px=args.drift_thresh)
-    tag = "[告警]" if report.alarm else "正常"
-    print(f"[偏移] {tag}: {report.reason}")
-    if report.ok:
-        print(f"       最大角位移={report.max_disp_px:.1f}px 平均={report.mean_disp_px:.1f}px")
-
-    if not res.ok:
-        return 2
-
-    # 需求2：角度估计 pan/tilt/roll
-    ang = angles.estimate_angles(res.H, frame.shape)
-    if ang.focal_px:
-        print(f"[角度] pan={ang.pan_deg:+.2f}° tilt={ang.tilt_deg:+.2f}° "
-              f"roll={ang.roll_deg:+.2f}° (f≈{ang.focal_px:.0f}px)")
+    # 接续已有会话 or 新建会话（首帧标定）
+    if args.session and Path(args.session).exists():
+        sess = TrackSession.from_manifest(args.session)
+        sess.out_dir = out_dir  # 允许输出目录变更
     else:
-        print(f"[角度] f 自标定失败 -> 退化为 roll≈{ang.roll_simple_deg:+.2f}°（pan/tilt 不可分离）")
+        polygon = _get_polygon(args, frame)
+        sess = TrackSession(out_dir, polygon)
 
-    # 需求3：多边形投影
-    poly_cur = homography.project_polygon(calib.polygon, res.H)
-    print("投影后多边形:", np.round(poly_cur, 1).tolist())
+    rec = sess.process_frame(args.current)
+    manifest = sess.save_manifest(out_dir / "session.json")
+    _print_log(rec)
 
-    if args.out:
-        canvas = frame.copy()
-        draw_polygon(canvas, calib.polygon, (160, 160, 160), 1)   # 原位置（灰）
-        draw_polygon(canvas, poly_cur, (0, 255, 0), 2)            # 跟随后（绿）
-        cv2.imwrite(args.out, canvas)
-        print(f"已保存标注图: {args.out}")
+    # 附加：偏移告警 + 角度估计（仅成功帧，用 H_0_to_cur 相对首帧/标准位）
+    if rec.method != "failed" and rec.H_0_to_cur:
+        H_0_cur = np.array(rec.H_0_to_cur, dtype=np.float64)
+        from augmented_reality.homography import HomographyResult
+        res = HomographyResult(H=H_0_cur, num_good=rec.num_matched,
+                               num_inliers=rec.num_inliers, ok=True)
+        report = drift.evaluate(res, frame.shape, drift_thresh_px=args.drift_thresh)
+        tag = "[告警]" if report.alarm else "正常"
+        print(f"  [偏移] {tag}: {report.reason}")
+        if report.ok:
+            print(f"         最大角位移={report.max_disp_px:.1f}px 平均={report.mean_disp_px:.1f}px")
+        ang = angles.estimate_angles(H_0_cur, frame.shape)
+        if ang.focal_px:
+            print(f"  [角度] pan={ang.pan_deg:+.2f}° tilt={ang.tilt_deg:+.2f}° "
+                  f"roll={ang.roll_deg:+.2f}° (f≈{ang.focal_px:.0f}px)")
+        else:
+            print(f"  [角度] f 自标定失败 -> roll≈{ang.roll_simple_deg:+.2f}°（pan/tilt 不可分离）")
+    print(f"  清单: {manifest}")
     return 0
 
 

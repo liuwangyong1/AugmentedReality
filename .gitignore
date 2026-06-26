@@ -6,9 +6,15 @@ dist/
 wheels/
 *.egg-info
 
+
 # Virtual environments
 .venv
 
 # 生成的标定缓存与临时图
 cache/
 tmp_*.png
+
+#资源路径和日志文件
+resources/
+logs/
+outputs/
